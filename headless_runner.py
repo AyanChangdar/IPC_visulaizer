@@ -1,6 +1,7 @@
 """Exercise the same backend as the GUI using a headless Qt event loop."""
 
 import argparse
+import sys
 import multiprocessing as mp
 import time
 
@@ -24,6 +25,7 @@ def run_headless(num_procs, seconds, deadlock=False, ipc_index=1, stdout=False):
     backend.start(num_procs, ipc_index)
     if not backend.running:
         print(backend.alert or backend.status)
+        backend.close()
         return 1
 
     QTimer.singleShot(round(seconds * 1000), app.quit)
@@ -33,12 +35,13 @@ def run_headless(num_procs, seconds, deadlock=False, ipc_index=1, stdout=False):
         backend.stop()
 
     if stdout:
-        print(backend.timeline, end="")
+        backend.write_timeline(sys.stdout)
     else:
         filename = f"ipcsync_log_{int(time.time())}.txt"
         with open(filename, "w", encoding="utf-8") as log:
-            log.write(backend.timeline)
+            backend.write_timeline(log)
         print(f"Headless run finished; log written to {filename}")
+    backend.close()
     return 0
 
 

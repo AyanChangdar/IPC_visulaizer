@@ -41,26 +41,61 @@ class IPCChannel:
         """Release parent-owned resources once the workers have exited."""
 
 
+
 class PipeChannel(IPCChannel):
+    """Destination-addressed pipes with bounded in-flight messages."""
+
+    message_bytes = 1024
+
     def __init__(self, num_procs, context=None):
         ctx = context or mp.get_context()
-        self.pipes = [ctx.Pipe(duplex=False) for _ in range(num_procs)]
-        # A pipe can have concurrent writers, but each must write a complete frame.
-        self.write_locks = [ctx.Lock() for _ in self.pipes]
+
+        self.pipes = [
+            ctx.Pipe(duplex=False)
+            for _ in range(num_procs)
+        ]
+
+        # Limit each destination to one outstanding message.
+        self.credits = [
+            ctx.BoundedSemaphore(1)
+            for _ in range(num_procs)
+        ]
 
     def send(self, src, dst, data):
         self._validate_process_id(src, len(self.pipes))
         self._validate_process_id(dst, len(self.pipes))
 
-        with self.write_locks[dst]:
-            self.pipes[dst][1].send(Message(src, dst, data, time.time()))
+        if len(data.encode("utf-8")) > self.message_bytes:
+            raise ValueError(
+                f"Pipe messages are limited to "
+                f"{self.message_bytes} bytes"
+            )
+
+        if not self.credits[dst].acquire(False):
+            return False
+
+        try:
+            self.pipes[dst][1].send(
+                Message(src, dst, data, time.perf_counter())
+            )
+        except Exception:
+            self.credits[dst].release()
+            raise
+
         return True
 
     def recv(self, dst):
         self._validate_process_id(dst, len(self.pipes))
 
         reader = self.pipes[dst][0]
-        return reader.recv() if reader.poll() else None
+
+        if not reader.poll():
+            return None
+
+        message = reader.recv()
+        self.credits[dst].release()
+
+        return message
 
     def close(self):
         for reader, writer in self.pipes:
@@ -80,7 +115,7 @@ class QueueChannel(IPCChannel):
         self._validate_process_id(src, len(self.queues))
         self._validate_process_id(dst, len(self.queues))
 
-        self.queues[dst].put(Message(src, dst, data, time.time()))
+        self.queues[dst].put(Message(src, dst, data, time.perf_counter()))
         return True
 
     def recv(self, dst):
@@ -122,7 +157,7 @@ class _SharedInbox:
             self.data[offset:offset + len(payload)] = payload
             self.lengths[slot] = len(payload)
             self.sources[slot] = src
-            self.timestamps[slot] = time.time()
+            self.timestamps[slot] = time.perf_counter()
             self.count.value += 1
         return True
 
