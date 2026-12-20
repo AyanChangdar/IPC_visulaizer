@@ -1,3 +1,4 @@
+
 """Destination-addressed multiprocessing channels for the simulator."""
 
 import multiprocessing as mp
@@ -17,6 +18,12 @@ class Message:
 
 class IPCChannel:
     """Each worker reads its own inbox. A false send result means retry later."""
+
+    @staticmethod
+    def _validate_process_id(pid, num_procs):
+        """Reject invalid process IDs before accessing an inbox."""
+        if type(pid) is not int or not 0 <= pid < num_procs:
+            raise ValueError(f"Invalid process ID: {pid}")
 
     def send(self, src: int, dst: int, data: str) -> bool:
         raise NotImplementedError
@@ -42,11 +49,16 @@ class PipeChannel(IPCChannel):
         self.write_locks = [ctx.Lock() for _ in self.pipes]
 
     def send(self, src, dst, data):
+        self._validate_process_id(src, len(self.pipes))
+        self._validate_process_id(dst, len(self.pipes))
+
         with self.write_locks[dst]:
             self.pipes[dst][1].send(Message(src, dst, data, time.time()))
         return True
 
     def recv(self, dst):
+        self._validate_process_id(dst, len(self.pipes))
+
         reader = self.pipes[dst][0]
         return reader.recv() if reader.poll() else None
 
@@ -65,10 +77,15 @@ class QueueChannel(IPCChannel):
         self.queues = [ctx.Queue() for _ in range(num_procs)]
 
     def send(self, src, dst, data):
+        self._validate_process_id(src, len(self.queues))
+        self._validate_process_id(dst, len(self.queues))
+
         self.queues[dst].put(Message(src, dst, data, time.time()))
         return True
 
     def recv(self, dst):
+        self._validate_process_id(dst, len(self.queues))
+
         try:
             return self.queues[dst].get_nowait()
         except Empty:
@@ -117,7 +134,12 @@ class _SharedInbox:
             slot = self.head.value
             offset = slot * self.message_bytes
             payload = bytes(self.data[offset:offset + self.lengths[slot]])
-            message = Message(self.sources[slot], dst, payload.decode(), self.timestamps[slot])
+            message = Message(
+                self.sources[slot],
+                dst,
+                payload.decode(),
+                self.timestamps[slot]
+            )
             self.head.value = (slot + 1) % self.capacity
             self.count.value -= 1
             return message
@@ -129,12 +151,22 @@ class SharedMemoryChannel(IPCChannel):
         self.inboxes = [_SharedInbox(ctx) for _ in range(num_procs)]
 
     def send(self, src, dst, data):
+        self._validate_process_id(src, len(self.inboxes))
+        self._validate_process_id(dst, len(self.inboxes))
+
         payload = data.encode()
+
         if len(payload) > _SharedInbox.message_bytes:
-            raise ValueError(f"Shared memory messages are limited to {_SharedInbox.message_bytes} bytes")
+            raise ValueError(
+                f"Shared memory messages are limited to "
+                f"{_SharedInbox.message_bytes} bytes"
+            )
+
         return self.inboxes[dst].put(src, payload)
 
     def recv(self, dst):
+        self._validate_process_id(dst, len(self.inboxes))
+
         return self.inboxes[dst].get(dst)
 
     def type_name(self):
