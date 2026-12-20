@@ -17,7 +17,17 @@ def exchange(index, channel, barrier, results):
     for sequence in range(SENDS):
         dst = (index + 1 + sequence % (WORKERS - 1)) % WORKERS
 
+        retry_deadline = time.monotonic() + 8
+
         while not channel.send(index, dst, f"{index}:{sequence}"):
+            message = channel.recv(index)
+
+            if message is not None:
+                received.append(message)
+
+            if time.monotonic() >= retry_deadline:
+                raise TimeoutError("IPC send retry timed out")
+
             time.sleep(0.001)
 
         message = channel.recv(index)
@@ -54,19 +64,21 @@ class TestAddressedChannels(unittest.TestCase):
             for index in range(WORKERS)
         ]
 
-        earliest = time.time()
+        earliest = time.perf_counter()
 
         try:
             for worker in workers:
                 worker.start()
 
-            observed = dict(results.get(timeout=20) for _ in workers)
+            observed = dict(
+                results.get(timeout=20) for _ in workers
+            )
 
             for worker in workers:
                 worker.join(timeout=5)
                 self.assertEqual(worker.exitcode, 0)
 
-            latest = time.time()
+            latest = time.perf_counter()
 
             self.assertEqual(set(observed), set(range(WORKERS)))
 
@@ -85,8 +97,12 @@ class TestAddressedChannels(unittest.TestCase):
 
                 for message in messages:
                     self.assertEqual(message.dst, dst)
-                    self.assertLessEqual(earliest, message.timestamp)
-                    self.assertLessEqual(message.timestamp, latest)
+                    self.assertLessEqual(
+                        earliest, message.timestamp
+                    )
+                    self.assertLessEqual(
+                        message.timestamp, latest
+                    )
 
                 self.assertIsNone(channel.recv(dst))
 
@@ -112,6 +128,51 @@ class TestAddressedChannels(unittest.TestCase):
     def test_shared_memory_concurrent_delivery(self):
         self.check_concurrent_delivery(SharedMemoryChannel)
 
+    def test_pipe_backpressure_and_recovery(self):
+        """Verify bounded pipe capacity and recovery."""
+
+        channel = PipeChannel(3)
+
+        try:
+            # First message occupies the destination inbox.
+            self.assertTrue(channel.send(0, 1, "First"))
+
+            # Additional messages must retry.
+            self.assertFalse(channel.send(2, 1, "Retry"))
+
+            # Other destination inboxes remain independent.
+            self.assertTrue(
+                channel.send(0, 2, "Independent")
+            )
+
+            self.assertEqual(
+                channel.recv(2).data,
+                "Independent"
+            )
+
+            # Receiving releases the destination credit.
+            self.assertEqual(
+                channel.recv(1).data,
+                "First"
+            )
+
+            # Sending becomes possible again.
+            self.assertTrue(channel.send(2, 1, "Retry"))
+
+            self.assertEqual(
+                channel.recv(1).data,
+                "Retry"
+            )
+
+            self.assertIsNone(channel.recv(1))
+
+            # Reject oversized payloads.
+            with self.assertRaises(ValueError):
+                channel.send(0, 1, "x" * 1025)
+
+        finally:
+            channel.close()
+
     def test_shared_memory_backpressure_and_wraparound(self):
         channel = SharedMemoryChannel(WORKERS)
         inbox = channel.inboxes[3]
@@ -121,25 +182,32 @@ class TestAddressedChannels(unittest.TestCase):
             for index in range(inbox.capacity)
         ]
 
-        for data in contents:
-            self.assertTrue(channel.send(0, 3, data))
+        try:
+            for data in contents:
+                self.assertTrue(channel.send(0, 3, data))
 
-        self.assertFalse(channel.send(1, 3, "retry"))
-        self.assertIsNone(channel.recv(2))
-        self.assertEqual(channel.recv(3).data, contents[0])
-        self.assertTrue(channel.send(1, 3, "retry"))
+            self.assertFalse(channel.send(1, 3, "retry"))
+            self.assertIsNone(channel.recv(2))
+            self.assertEqual(channel.recv(3).data, contents[0])
+            self.assertTrue(channel.send(1, 3, "retry"))
 
-        self.assertEqual(
-            [channel.recv(3).data for _ in contents],
-            contents[1:] + ["retry"]
-        )
-
-        with self.assertRaises(ValueError):
-            channel.send(
-                0,
-                3,
-                "x" * (inbox.message_bytes + 1)
+            self.assertEqual(
+                [
+                    channel.recv(3).data
+                    for _ in contents
+                ],
+                contents[1:] + ["retry"]
             )
+
+            with self.assertRaises(ValueError):
+                channel.send(
+                    0,
+                    3,
+                    "x" * (inbox.message_bytes + 1)
+                )
+
+        finally:
+            channel.close()
 
     def test_invalid_process_ids(self):
         """All IPC channels must reject invalid process IDs."""
@@ -163,20 +231,32 @@ class TestAddressedChannels(unittest.TestCase):
         )
 
         for channel_class in channel_classes:
-            with self.subTest(channel=channel_class.__name__):
+            with self.subTest(
+                channel=channel_class.__name__
+            ):
                 channel = channel_class(2)
 
                 try:
                     for pid in invalid_ids:
-                        with self.subTest(pid=pid, operation="send_source"):
+
+                        with self.subTest(
+                            pid=pid,
+                            operation="send_source"
+                        ):
                             with self.assertRaises(ValueError):
                                 channel.send(pid, 0, "test")
 
-                        with self.subTest(pid=pid, operation="send_destination"):
+                        with self.subTest(
+                            pid=pid,
+                            operation="send_destination"
+                        ):
                             with self.assertRaises(ValueError):
                                 channel.send(0, pid, "test")
 
-                        with self.subTest(pid=pid, operation="receive"):
+                        with self.subTest(
+                            pid=pid,
+                            operation="receive"
+                        ):
                             with self.assertRaises(ValueError):
                                 channel.recv(pid)
 

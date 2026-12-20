@@ -2,6 +2,7 @@ import multiprocessing as mp
 import sys
 import time
 from queue import Empty
+from pathlib import Path
 
 import psutil
 from PySide6.QtCore import QObject, Property, QRunnable, QThreadPool, QTimer, Signal, Slot
@@ -9,6 +10,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QQmlApplicationEngine
 
 from diagnostics import Diagnostics, LockWait
+from event_log import EventLog
 from ipc_engine import PipeChannel, QueueChannel, SharedMemoryChannel
 from worker import process_worker
 
@@ -105,7 +107,8 @@ class Backend(QObject):
         self._ctx = mp.get_context("spawn")
         self._running = False
         self._status = "Idle"
-        self._timeline = "Welcome to IPCSync Debugger!\n"
+        self._event_log = EventLog(capacity=2000)
+        self._event_log.append("Welcome to IPCSync Debugger!\n")
         self._alert = ""
         self._throughput = "Throughput: 0.0 msg/s"
         self._latency = "Avg. Latency: 0.00 ms"
@@ -149,7 +152,7 @@ class Backend(QObject):
 
     @Property(str, notify=timelineChanged)
     def timeline(self):
-        return self._timeline
+        return self._event_log.recent_text
 
     @Property(str, notify=alertChanged)
     def alert(self):
@@ -212,11 +215,12 @@ class Backend(QObject):
 
             self._channel_type = self.channel.type_name()
             self.channelTypeChanged.emit()
-            self._timeline = (
+            self._event_log.clear()
+            self._event_log.append(
                 f"--- Starting simulation with {num_procs} processes using {self._channel_type} ---\n"
             )
             if self._demo:
-                self._timeline += "--- Deadlock demo: P2 and P3 each take one lock ---\n"
+                self._event_log.append("--- Deadlock demo: P2 and P3 each take one lock ---\n")
             self.timelineChanged.emit()
 
             for index in range(num_procs):
@@ -238,7 +242,7 @@ class Backend(QObject):
             self.update_status(f"Could not start workers: {exc}")
             return
 
-        self.start_time = time.time()
+        self.start_time = time.perf_counter()
         self._running = True
         self._monitor = ProcessMonitor()
         self._process_metrics = [process_record(*worker) for worker in self._worker_snapshot()]
@@ -269,7 +273,7 @@ class Backend(QObject):
             self._deadlock_active = False
             self.deadlockActiveChanged.emit()
 
-        self._timeline += "--- Simulation Stopped ---\n"
+        self._event_log.append("--- Simulation Stopped ---\n")
         self.timelineChanged.emit()
         self._running = False
         self.runningChanged.emit()
@@ -308,12 +312,19 @@ class Backend(QObject):
         self._demo = None
         self.diagnostics = None
 
+    def write_timeline(self, destination):
+        self._event_log.write_to(destination)
+
+    def close(self):
+        self.stop()
+        self._event_log.close()
+
     @Slot()
     def exportLog(self):
         try:
             filename = f"ipcsync_log_{int(time.time())}.txt"
             with open(filename, "w", encoding="utf-8") as f:
-                f.write(self._timeline)
+                self.write_timeline(f)
             self.update_status(f"Log exported to {filename}")
         except OSError as exc:
             self.update_status(f"Error exporting log: {exc}")
@@ -388,7 +399,7 @@ class Backend(QObject):
 
         self._update_deadlock(lines)
         if lines:
-            self._timeline += "\n".join(lines) + "\n"
+            self._event_log.append("\n".join(lines) + "\n")
             self.timelineChanged.emit()
 
     def _update_deadlock(self, lines):
@@ -408,9 +419,32 @@ class Backend(QObject):
         if not self._running:
             return
 
+        failed_workers = [
+            (index, process.exitcode)
+            for index, process in enumerate(self.processes)
+            if process.exitcode is not None
+        ]
+
+        if failed_workers:
+            details = ", ".join(
+                f"P{index} (exit code {code})"
+                for index, code in failed_workers
+            )
+
+            message = f"Worker failure: {details}. Simulation stopped."
+
+            self._event_log.append(message + "\n")
+            self.timelineChanged.emit()
+
+            self.stop()
+
+            self.update_status(message)
+            self._set_alert(message)
+            return
+
         if self.diagnostics is None:
             self.update_status(self.channel.status())
-        elapsed = time.time() - self.start_time
+        elapsed = time.perf_counter() - self.start_time
         if elapsed > 0:
             self._throughput = f"Throughput: {self.message_count / elapsed:.1f} msg/s"
             latency = 1000 * self.total_latency / self.message_count if self.message_count else 0.0
@@ -424,11 +458,11 @@ def main():
     backend = Backend()
 
     engine.rootContext().setContextProperty("backend", backend)
-    engine.load("gui.qml")
+    engine.load(str(Path(__file__).resolve().parent / "gui.qml"))
     if not engine.rootObjects():
         sys.exit(-1)
 
-    app.aboutToQuit.connect(backend.stop)
+    app.aboutToQuit.connect(backend.close)
     sys.exit(app.exec())
 
 

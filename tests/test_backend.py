@@ -22,7 +22,7 @@ class TestBackend(unittest.TestCase):
 
     def setUp(self):
         self.backend = Backend()
-        self.addCleanup(self.backend.stop)
+        self.addCleanup(self.backend.close)
 
     def wait_until(self, predicate, timeout=8):
         deadline = time.monotonic() + timeout
@@ -61,10 +61,14 @@ class TestBackend(unittest.TestCase):
         victim.terminate()
         victim.join(timeout=5)
         self.assertFalse(victim.is_alive())
-        self.wait_until(lambda: not self.backend.processMetrics[1]["alive"])
-        self.assertEqual(self.backend.processMetrics[1], {
-            "index": 1, "pid": pids[1], "cpu": None, "memory": None, "status": None, "alive": False,
-        })
+        self.wait_until(lambda: not self.backend.running)
+
+        self.assertIn("Worker failure", self.backend.alert)
+        self.assertIn("P1", self.backend.alert)
+        self.assertIn("exit code", self.backend.timeline)
+        self.assertIn("Simulation stopped", self.backend.status)
+        self.assertEqual(self.backend.processMetrics, [])
+        self.assertEqual(self.backend.processes, [])
 
         self.backend.stop()
         self.assertFalse(self.backend.process_timer.isActive())

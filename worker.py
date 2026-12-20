@@ -32,7 +32,7 @@ def process_worker(index, num_procs, channel, stop_reader, log_queue, deadlock=N
         while not wait([stop_reader], timeout=0.01):
             message = channel.recv(index)
             if message is not None:
-                log_queue.put((message, time.time() - message.timestamp))
+                log_queue.put((message, time.perf_counter() - message.timestamp))
 
             if pending is None and num_procs > 1 and time.monotonic() >= next_send:
                 dst = (index + random.randrange(1, num_procs)) % num_procs
